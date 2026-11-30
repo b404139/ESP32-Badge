@@ -5,6 +5,7 @@
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_co5300.h"
 #include "driver/spi_master.h"
+#include "driver/gpio.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_system.h"
@@ -17,11 +18,19 @@
 #define W DISPLAY_W
 #define H DISPLAY_H
 #define STRIP_ROWS 128
+#define LCD_TE_GPIO GPIO_NUM_13
+#define STRIPS_PER_TE 2
+#define TE_TIMEOUT_MS 50
 
 static esp_lcd_panel_handle_t s_panel;
 static esp_lcd_panel_io_handle_t s_io;
 static uint16_t *s_strip;
 static SemaphoreHandle_t s_refresh_sem;
+static SemaphoreHandle_t s_te_sem;
+static bool s_te_configured;
+static bool s_te_fallback_tried;
+static volatile bool s_te_ready;
+static volatile uint32_t s_te_count;
 static bool s_inited;
 static esp_lcd_touch_handle_t s_tp;
 static bool s_touch_inited;
@@ -68,6 +77,72 @@ IRAM_ATTR static bool refresh_cb(esp_lcd_panel_io_handle_t io, esp_lcd_panel_io_
     BaseType_t yield = pdFALSE;
     xSemaphoreGiveFromISR(s_refresh_sem, &yield);
     return yield == pdTRUE;
+}
+
+IRAM_ATTR static void te_isr(void *arg)
+{
+    BaseType_t yield = pdFALSE;
+    s_te_count++;
+    xSemaphoreGiveFromISR(s_te_sem, &yield);
+    if (yield == pdTRUE) {
+        portYIELD_FROM_ISR();
+    }
+}
+
+static void te_sync_start(void)
+{
+    gpio_int_type_t te_edge = GPIO_INTR_POSEDGE;
+    if (!s_te_configured) {
+        const gpio_config_t te_cfg = {
+            .intr_type = GPIO_INTR_DISABLE,
+            .mode = GPIO_MODE_INPUT,
+            .pin_bit_mask = 1ULL << LCD_TE_GPIO,
+            .pull_down_en = GPIO_PULLDOWN_DISABLE,
+            .pull_up_en = GPIO_PULLUP_ENABLE,
+        };
+        ESP_ERROR_CHECK(gpio_config(&te_cfg));
+        te_edge = gpio_get_level(LCD_TE_GPIO) ? GPIO_INTR_NEGEDGE : GPIO_INTR_POSEDGE;
+        ESP_ERROR_CHECK(gpio_set_intr_type(LCD_TE_GPIO, te_edge));
+        esp_err_t ret = gpio_install_isr_service(ESP_INTR_FLAG_LOWMED);
+        if (ret != ESP_OK && ret != ESP_ERR_INVALID_STATE) {
+            ESP_ERROR_CHECK(ret);
+        }
+        ESP_ERROR_CHECK(gpio_isr_handler_add(LCD_TE_GPIO, te_isr, NULL));
+        s_te_configured = true;
+        ESP_LOGI(TAG, "TE sync GPIO%d edge=%s", LCD_TE_GPIO,
+                 te_edge == GPIO_INTR_NEGEDGE ? "falling" : "rising");
+    }
+    s_te_ready = true;
+    vTaskDelay(pdMS_TO_TICKS(50));
+    if (s_te_count == 0 && !s_te_fallback_tried) {
+        s_te_fallback_tried = true;
+        gpio_set_intr_type(LCD_TE_GPIO,
+                           te_edge == GPIO_INTR_NEGEDGE ? GPIO_INTR_POSEDGE : GPIO_INTR_NEGEDGE);
+        vTaskDelay(pdMS_TO_TICKS(50));
+        ESP_LOGW(TAG, "TE edge fallback enabled");
+    }
+    if (s_te_count == 0) {
+        s_te_ready = false;
+        ESP_LOGE(TAG, "TE signal not detected, sync disabled");
+        return;
+    }
+    ESP_LOGI(TAG, "TE sync ready (%lu pulses)", (unsigned long)s_te_count);
+}
+
+static void wait_for_te(void)
+{
+    if (!s_te_ready) {
+        return;
+    }
+    xSemaphoreTake(s_te_sem, 0);
+    if (xSemaphoreTake(s_te_sem, pdMS_TO_TICKS(TE_TIMEOUT_MS)) != pdTRUE) {
+        static TickType_t last_warning = 0;
+        TickType_t now = xTaskGetTickCount();
+        if (now - last_warning > pdMS_TO_TICKS(2000)) {
+            last_warning = now;
+            ESP_LOGW(TAG, "TE timeout, flushing without sync");
+        }
+    }
 }
 
 // ---- debug text overlay (5x7 font, 2x scale) ----
@@ -250,6 +325,10 @@ esp_err_t display_init(void)
     if (!s_refresh_sem) {
         return ESP_ERR_NO_MEM;
     }
+    s_te_sem = xSemaphoreCreateBinary();
+    if (!s_te_sem) {
+        return ESP_ERR_NO_MEM;
+    }
     const esp_lcd_panel_io_callbacks_t cbs = { .on_color_trans_done = refresh_cb };
     esp_lcd_panel_io_register_event_callbacks(s_io, &cbs, NULL);
 
@@ -301,6 +380,9 @@ void display_flush_rect(const uint16_t *fb, int x0, int y0, int width, int heigh
                 }
             }
         }
+        if ((y / STRIP_ROWS) % STRIPS_PER_TE == 0) {
+            wait_for_te();
+        }
         if (esp_lcd_panel_draw_bitmap(s_panel, x0, y0 + y, x0 + width, y0 + y + rows, s_strip) == ESP_OK) {
             xSemaphoreTake(s_refresh_sem, portMAX_DELAY);
         }
@@ -316,6 +398,11 @@ void display_on(bool on)
 {
     if (s_panel) {
         esp_lcd_panel_disp_on_off(s_panel, on);
+        if (on && !s_te_ready) {
+            te_sync_start();
+        } else if (!on) {
+            s_te_ready = false;
+        }
     }
 }
 

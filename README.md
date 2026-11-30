@@ -167,6 +167,7 @@ BOOT 单击由 `app_btn` 通知独立 `app_switch` 任务，串行停止、启�
 - 自建 CO5300 QSPI 面板，复用 `esp_lcd_co5300`。
 - 先初始化，再通过 `disp_sleep` 做 Deep-Standby 电源循环，清除 AMOLED 模拟域锁死状态。
 - PSRAM 帧缓冲不能直接 DMA；`display_flush_rect()` 使用内部 RAM、64 字节对齐的 128 行 DMA 条带，并完成 RGB565 字节序转换。
+- 使用 GPIO13 TE 上升沿同步面板消隐，每两条 DMA 条带等待一次 TE，避免可见扫描期写入 GRAM 造成撕裂；TE 超时时降级为不同步刷新并限频告警。
 - Grokbot 首帧全屏刷新，后续按 packed 帧字节差计算脏矩形，只绘制并刷新变化区域；CO5300 局部刷新坐标按 2 像素向外对齐，避免奇偶坐标错位产生细条纹。整帧 QSPI 颜色传输从 30 次降至 4 次，局部更新通常更少。开启 debug overlay 时仍全屏刷新。
 - 首帧写入 GRAM 后才 `display_on(true)`，避免开机彩闪。
 
